@@ -18,18 +18,27 @@ from .planner import (
     ScenarioSpec,
     ValidationError,
     check_plug,
+    check_power_off,
+    check_power_on,
     check_unplug,
+    cord_contribution,
+    energized_cord_ids,
     make_plan,
     pdu_loads,
     validate_spec,
 )
 
 app = FastAPI(
-    title="机柜双电源改线演练 API",
-    version="1.0.0",
+    title="机柜双电源改线演练 API（含停送电检修）",
+    version="1.1.0",
     description=(
         "录入 PDU 功率上限、服务器功率、当前接线与目标插口（可选一个空闲中转口），"
-        "获取逐步拔插顺序及每步 PDU 负载；支持逐步回报成败，插入失败后按实际接线重新规划。"
+        "获取逐步拔插顺序及每步 PDU 负载；支持逐步回报成败，插入失败后按实际接线重新规划。\n\n"
+        "停送电检修流程：先用 `POST /scenarios/{id}/power-off` 停一只 PDU（同一时间只停一只；"
+        "停电 PDU 插口仍按实际接线占用但不给电，负载按实际得电线路分摊），"
+        "停电期间用 `advance` 或 `/actions` 接线，再用 `POST /scenarios/{id}/power-on` 送电；"
+        "停电、每次拔插后与送电后都强制所有服务器有电、所有 PDU 不超限，"
+        "拒绝信息会说明当前停电/送电状态以及哪台掉电或哪只 PDU 超载。"
     ),
 )
 
@@ -83,6 +92,27 @@ class AdvanceIn(BaseModel):
 
 class ClearBlockIn(BaseModel):
     socket_id: str = Field(..., description="解除不可用标记的插口", examples=["B2"])
+
+
+class PowerOffIn(BaseModel):
+    pdu_id: str = Field(..., description="要停电的 PDU 标识；每个场景同一时间只停一只", examples=["PDU-A"])
+    note: Optional[str] = Field(None, description="可选备注（如检修票号）", examples=["检修票 PDM-01"])
+
+
+class PowerOnIn(BaseModel):
+    note: Optional[str] = Field(None, description="可选备注", examples=["接线完成，恢复供电"])
+
+
+class PowerActionIn(BaseModel):
+    """通用停送电入口（/power）的请求体；与 /power-off、/power-on 等价。"""
+
+    action: str = Field(
+        ...,
+        description="停送电动作：off/stop/power_off=停电，on/start/power_on/restore=送电",
+        examples=["off"],
+    )
+    pdu_id: Optional[str] = Field(None, description="停电时必填的 PDU 标识；送电可留空", examples=["PDU-A"])
+    note: Optional[str] = Field(None, description="可选备注")
 
 
 # ---------------------------------------------------------------------------
@@ -147,12 +177,49 @@ def _build_spec(payload: ScenarioIn) -> ScenarioSpec:
     return spec
 
 
+def _server_status(spec: ScenarioSpec, record: dict) -> list[dict]:
+    """每台服务器的实际得电情况（停电 PDU 上的线不计入得电线路）。"""
+    locations = record["locations"]
+    off_pdu = record.get("off_pdu")
+    statuses = []
+    for server_id, power in spec.server_power.items():
+        energized = energized_cord_ids(spec, server_id, locations, off_pdu)
+        supplied = sum(
+            cord_contribution(spec, cid, locations, off_pdu)
+            for cid in spec.server_cords[server_id]
+        )
+        supply_pdus = sorted({spec.socket_pdu[locations[cid]] for cid in energized})
+        statuses.append(
+            {
+                "server_id": server_id,
+                "power_w": power,
+                "powered": bool(energized),
+                "energized_cords": energized,
+                "de_energized_cords": [
+                    cid for cid in spec.server_cords[server_id] if cid not in energized
+                ],
+                "supply_pdu_ids": supply_pdus,
+                "supplied_load_w": round(supplied, 6),
+            }
+        )
+    return statuses
+
+
 def _snapshot(record: dict) -> dict:
     spec: ScenarioSpec = record["spec"]
     locations = record["locations"]
-    loads = pdu_loads(spec, locations)
+    off_pdu = record.get("off_pdu")
+    loads = pdu_loads(spec, locations, off_pdu)
+    servers = _server_status(spec, record)
     return {
         "scenario_id": record["id"],
+        # 供电状态：powered_on=全部送电；powered_off=有一只 PDU 停电
+        "power_state": "powered_off" if off_pdu is not None else "powered_on",
+        "off_pdu": off_pdu,
+        "powered_off_pdu": off_pdu,  # 语义化别名
+        "powered_pdu_ids": [pdu_id for pdu_id in spec.pdus if pdu_id != off_pdu],
+        "all_servers_powered": all(s["powered"] for s in servers),
+        "servers": servers,
         "transit_socket": spec.transit,
         "blocked_sockets": sorted(record["blocked"]),
         "locations": dict(locations),
@@ -170,7 +237,8 @@ def _snapshot(record: dict) -> dict:
 def _replan(record: dict) -> dict:
     spec: ScenarioSpec = record["spec"]
     blocked = frozenset(record["blocked"])
-    steps, blockers = make_plan(spec, record["locations"], blocked)
+    off_pdu = record.get("off_pdu")
+    steps, blockers = make_plan(spec, record["locations"], blocked, off_pdu)
     record["plan"] = steps
     record["blockers"] = blockers
     return {
@@ -200,6 +268,7 @@ def create_scenario(payload: ScenarioIn):
         "spec": spec,
         "locations": locations,
         "blocked": set(),
+        "off_pdu": None,  # 当前停电的 PDU；None 表示全部送电，同一时间至多一只
         "history": [],
         "plan": [],
         "blockers": None,
@@ -248,23 +317,36 @@ async def advance(scenario_id: str, payload: AdvanceIn):
     async with store.lock_for(scenario_id):
         plan = record["plan"]
         if record["blockers"] is not None:
-            raise HTTPException(status_code=409, detail="当前场景已无可行方案，请先解除插口标记或调整场景。")
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "当前规划已受阻（无可行顺序），advance 不再执行首步；"
+                    "但仍可调用 /actions 手动执行安全拔插、/power-off 或 /power-on 切换供电状态、"
+                    "或 /clear-block 解除插口标记，系统会按实际状态重新校验与规划。"
+                ),
+            )
         if not plan:
             raise HTTPException(status_code=409, detail="规划已全部执行完毕，没有下一步。")
 
         step = plan[0]
         action = step["action"]
         spec: ScenarioSpec = record["spec"]
+        off_pdu = record.get("off_pdu")
 
         if payload.success:
             if action["type"] == "unplug":
-                err = check_unplug(spec, record["locations"], action["cord"])
+                err = check_unplug(spec, record["locations"], action["cord"], off_pdu)
             else:
                 err = check_plug(
-                    spec, record["locations"], action["cord"], action["socket"], frozenset(record["blocked"])
+                    spec,
+                    record["locations"],
+                    action["cord"],
+                    action["socket"],
+                    frozenset(record["blocked"]),
+                    off_pdu,
                 )
             if err is not None:
-                raise HTTPException(status_code=409, detail=f"动作已不再合法（接线可能已被手动改动）：{err}")
+                raise HTTPException(status_code=409, detail=f"动作已不再合法（接线或供电状态可能已被手动改动）：{err}")
             if action["type"] == "unplug":
                 record["locations"][action["cord"]] = None
             else:
@@ -276,7 +358,7 @@ async def advance(scenario_id: str, payload: AdvanceIn):
                     "result": "success",
                     "note": payload.note,
                     "pdu_loads_w": {
-                        pdu: round(w, 6) for pdu, w in pdu_loads(spec, record["locations"]).items()
+                        pdu: round(w, 6) for pdu, w in pdu_loads(spec, record["locations"], record.get("off_pdu")).items()
                     },
                 }
             )
@@ -294,7 +376,7 @@ async def advance(scenario_id: str, payload: AdvanceIn):
                 "result": "failed_plug",
                 "note": payload.note or "插入失败，线保持拔下状态",
                 "pdu_loads_w": {
-                    pdu: round(w, 6) for pdu, w in pdu_loads(spec, record["locations"]).items()
+                    pdu: round(w, 6) for pdu, w in pdu_loads(spec, record["locations"], record.get("off_pdu")).items()
                 },
             }
         else:
@@ -305,7 +387,7 @@ async def advance(scenario_id: str, payload: AdvanceIn):
                 "result": "failed_unplug",
                 "note": payload.note or "拔线失败，线保持原位",
                 "pdu_loads_w": {
-                    pdu: round(w, 6) for pdu, w in pdu_loads(spec, record["locations"]).items()
+                    pdu: round(w, 6) for pdu, w in pdu_loads(spec, record["locations"], record.get("off_pdu")).items()
                 },
             }
         record["history"].append(fail_record)
@@ -321,13 +403,17 @@ async def manual_action(scenario_id: str, payload: ActionIn):
     async with store.lock_for(scenario_id):
         spec: ScenarioSpec = record["spec"]
         blocked = frozenset(record["blocked"])
+        off_pdu = record.get("off_pdu")
         if payload.type == "unplug":
-            err = check_unplug(spec, record["locations"], payload.cord)
+            err = check_unplug(spec, record["locations"], payload.cord, off_pdu)
         else:
             if not payload.socket:
                 raise HTTPException(status_code=422, detail="插入动作必须提供 socket。")
-            err = check_plug(spec, record["locations"], payload.cord, payload.socket, blocked)
+            err = check_plug(
+                spec, record["locations"], payload.cord, payload.socket, blocked, off_pdu
+            )
         if err is not None:
+            # 拒绝时状态不做任何修改：check_* 只在假想状态上计算。
             raise HTTPException(status_code=409, detail=err)
 
         if payload.type == "unplug":
@@ -340,7 +426,7 @@ async def manual_action(scenario_id: str, payload: ActionIn):
                 "action": payload.model_dump(exclude_none=True),
                 "result": "manual",
                 "pdu_loads_w": {
-                    pdu: round(w, 6) for pdu, w in pdu_loads(spec, record["locations"]).items()
+                    pdu: round(w, 6) for pdu, w in pdu_loads(spec, record["locations"], record.get("off_pdu")).items()
                 },
             }
         )
@@ -356,6 +442,104 @@ async def clear_block(scenario_id: str, payload: ClearBlockIn):
             raise HTTPException(status_code=404, detail=f"插口 {payload.socket_id} 没有不可用标记。")
         record["blocked"].discard(payload.socket_id)
         return _replan(record)
+
+
+# ---------------------------------------------------------------------------
+# 停送电（停电检修）
+# ---------------------------------------------------------------------------
+
+def _record_power_event(record: dict, action: dict, result: str, note: str) -> dict:
+    """把一次停/送电记入历史，并附动作后实际供电负载。"""
+    spec: ScenarioSpec = record["spec"]
+    event = {
+        "index": len(record["history"]) + 1,
+        "action": action,
+        "result": result,
+        "note": note,
+        "pdu_loads_w": {
+            pdu: round(w, 6)
+            for pdu, w in pdu_loads(spec, record["locations"], record.get("off_pdu")).items()
+        },
+    }
+    record["history"].append(event)
+    return event
+
+
+def _do_power_off(record: dict, pdu_id: str, note: Optional[str]) -> dict:
+    """在已持锁的前提下执行停电；校验失败抛 409 且不改动场景。"""
+    spec: ScenarioSpec = record["spec"]
+    err = check_power_off(spec, record["locations"], record.get("off_pdu"), pdu_id)
+    if err is not None:
+        raise HTTPException(status_code=409, detail=err)
+    record["off_pdu"] = pdu_id
+    event = _record_power_event(
+        record,
+        {"type": "power_off", "pdu_id": pdu_id},
+        "success",
+        note or f"停 {pdu_id}，进入停电检修状态（插口仍按实际接线占用）",
+    )
+    result = _replan(record)  # 按停电状态重排，保证计划步骤在当前供电下合法
+    result["power_event"] = event
+    return result
+
+
+def _do_power_on(record: dict, note: Optional[str]) -> dict:
+    """在已持锁的前提下恢复送电；校验失败抛 409 且保持停电状态。"""
+    off_pdu = record.get("off_pdu")
+    spec: ScenarioSpec = record["spec"]
+    err = check_power_on(spec, record["locations"], off_pdu)
+    if err is not None:
+        raise HTTPException(status_code=409, detail=err)
+    record["off_pdu"] = None
+    event = _record_power_event(
+        record,
+        {"type": "power_on", "pdu_id": off_pdu},
+        "success",
+        note or f"{off_pdu} 接线完成，恢复送电",
+    )
+    result = _replan(record)  # 送电后按实际接线继续规划改线
+    result["power_event"] = event
+    return result
+
+
+@app.post("/scenarios/{scenario_id}/power-off", tags=["停送电"], summary="停一只 PDU，开始停电检修")
+async def power_off(scenario_id: str, payload: PowerOffIn):
+    """停掉指定的一只 PDU（每个场景同一时间只停一只）。
+
+    停电后该 PDU 的插口仍按实际接线占用，但不给电；负载按各服务器
+    **实际得电线路**分摊。若停电会导致某台服务器掉电、或某只供电 PDU
+    超载，返回 409 并说明原因，场景原样不变。成功后按停电状态重排计划。
+    """
+    record = store.get(scenario_id)
+    async with store.lock_for(scenario_id):
+        return _do_power_off(record, payload.pdu_id, payload.note)
+
+
+@app.post("/scenarios/{scenario_id}/power-on", tags=["停送电"], summary="恢复送电，随后按实际接线继续改线")
+async def power_on(scenario_id: str, payload: Optional[PowerOnIn] = None):
+    """恢复此前停电 PDU 的供电。
+
+    送电后按实际接线重算负载；若恢复供电会使某只 PDU 超限，返回 409
+    并给出超载 PDU 与负载，PDU 保持停电、接线不变，可继续手动调整后重试。
+    """
+    record = store.get(scenario_id)
+    async with store.lock_for(scenario_id):
+        return _do_power_on(record, payload.note if payload is not None else None)
+
+
+@app.post("/scenarios/{scenario_id}/power", tags=["停送电"], summary="通用停送电入口（action=off/on）")
+async def power_action(scenario_id: str, payload: PowerActionIn):
+    """与 /power-off、/power-on 等价的通用入口，便于脚本统一调用。"""
+    record = store.get(scenario_id)
+    async with store.lock_for(scenario_id):
+        action = payload.action.lower()
+        if action in {"off", "stop", "power_off", "poweroff"}:
+            if not payload.pdu_id:
+                raise HTTPException(status_code=422, detail="停电动作必须在 pdu_id 中指定要停的 PDU。")
+            return _do_power_off(record, payload.pdu_id, payload.note)
+        if action in {"on", "start", "power_on", "poweron", "restore"}:
+            return _do_power_on(record, payload.note)
+        raise HTTPException(status_code=422, detail=f"未知停送电动作 {payload.action!r}，应为 off 或 on。")
 
 
 @app.get("/health", tags=["运维"])
